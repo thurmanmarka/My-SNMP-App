@@ -70,6 +70,18 @@ oids:
   # System location
   sysLocation: ".1.3.6.1.2.1.1.6.0"
 
+# Weather station watch: shows a banner on this page when the WX station
+# stops sending data, loses its SDR dongle, or stops answering SNMP
+weather_watch:
+  enabled: true
+  # MyWeatherDash station status (runs on this same Pi)
+  station_url: "http://127.0.0.1:8081/api/station"
+  # WX Pi, checked directly over SNMP ("" to skip)
+  station_ip: "192.168.86.11"
+  interval_seconds: 60
+  # Alert when the newest weather record is older than this
+  stale_minutes: 15
+
 # Output settings
 output:
   # Path to devices database

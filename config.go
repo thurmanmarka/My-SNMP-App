@@ -63,6 +63,20 @@ type Config struct {
 		IntervalSeconds int    `yaml:"interval_seconds"`
 		CSVDir          string `yaml:"csv_dir"`
 	} `yaml:"poller"`
+
+	WeatherWatch WeatherWatchConfig `yaml:"weather_watch"`
+}
+
+// WeatherWatchConfig drives the WX station alert banner (wxwatch.go)
+type WeatherWatchConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// MyWeatherDash's station status endpoint
+	StationURL string `yaml:"station_url"`
+	// WX Pi address for the SNMP reachability check ("" skips it)
+	StationIP       string `yaml:"station_ip"`
+	IntervalSeconds int    `yaml:"interval_seconds"`
+	// Alert when the newest weather record is older than this
+	StaleMinutes int `yaml:"stale_minutes"`
 }
 
 // LoadConfig reads and parses the YAML configuration file
@@ -122,6 +136,15 @@ func LoadConfig(filename string) (*Config, error) {
 	}
 	if config.Poller.CSVDir == "" {
 		config.Poller.CSVDir = "metrics"
+	}
+	if config.WeatherWatch.StationURL == "" {
+		config.WeatherWatch.StationURL = "http://127.0.0.1:8081/api/station"
+	}
+	if config.WeatherWatch.IntervalSeconds <= 0 {
+		config.WeatherWatch.IntervalSeconds = 60
+	}
+	if config.WeatherWatch.StaleMinutes <= 0 {
+		config.WeatherWatch.StaleMinutes = 15
 	}
 
 	return &config, nil

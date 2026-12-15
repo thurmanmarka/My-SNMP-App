@@ -65,6 +65,10 @@ func StartWebServer(config *Config) error {
 	go startScheduler(config)
 	linuxPoller = NewLinuxPoller(config)
 	go linuxPoller.Start()
+	if config.WeatherWatch.Enabled {
+		weatherWatch = newWeatherWatch(config.WeatherWatch, snmpReachable(config))
+		go weatherWatch.Start()
+	}
 
 	// Routes
 	http.HandleFunc("/", handleIndex)
@@ -74,6 +78,7 @@ func StartWebServer(config *Config) error {
 	http.HandleFunc("/api/metrics", handleAPIMetrics)
 	http.HandleFunc("/api/metrics/history", handleAPIMetricsHistory)
 	http.HandleFunc("/api/live", handleAPILive(config))
+	http.HandleFunc("/api/alerts", handleAPIAlerts)
 	http.Handle("/static/", http.StripPrefix("/static/", http.FileServer(http.Dir("static"))))
 	http.HandleFunc("/health", handleHealth)
 	http.HandleFunc("/snmp/health", handleHealth)
