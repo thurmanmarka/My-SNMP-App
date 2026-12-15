@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/csv"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -399,7 +401,19 @@ func (s *Store) FinishScan(id int64, hostsAlive, devicesFound int, status, messa
 }
 
 // SaveMetrics writes one poll's results. Failed polls go to poll_errors.
+// A deadlock (MariaDB error 1213) rolls the whole poll back, so it is tried
+// once more rather than losing that minute for every device.
 func (s *Store) SaveMetrics(results []*LinuxMetrics) error {
+	err := s.saveMetrics(results)
+	var me *mysql.MySQLError
+	if errors.As(err, &me) && me.Number == 1213 {
+		log.Printf("Poller: deadlock writing metrics, retrying")
+		err = s.saveMetrics(results)
+	}
+	return err
+}
+
+func (s *Store) saveMetrics(results []*LinuxMetrics) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -454,46 +468,96 @@ func (s *Store) SaveMetrics(results []*LinuxMetrics) error {
 	return tx.Commit()
 }
 
-// rollupQueries summarise raw rows into hourly rows for completed hours in
-// [from, to). Re-running them over the same hours just recomputes the rows.
-var rollupQueries = []string{
-	`INSERT INTO metrics_cpu_hourly (device_id, hour, avg_load_pct, max_load_pct, samples)
+// rollupQueries summarise one device's raw rows into hourly rows for
+// completed hours in [from, to). Re-running them over the same hours just
+// recomputes the rows. {hint} is replaced by deviceTSHint for the source
+// table, so each query reads only that device's rows for those hours.
+var rollupQueries = []struct{ table, sql string }{
+	{"metrics_cpu", `INSERT INTO metrics_cpu_hourly (device_id, hour, avg_load_pct, max_load_pct, samples)
 		SELECT device_id, DATE_FORMAT(ts, '%Y-%m-%d %H:00:00') AS h,
 			AVG(avg_load_pct), MAX(avg_load_pct), COUNT(*)
-		FROM metrics_cpu WHERE ts >= ? AND ts < ? GROUP BY device_id, h
+		FROM metrics_cpu{hint} WHERE device_id = ? AND ts >= ? AND ts < ? GROUP BY device_id, h
 		ON DUPLICATE KEY UPDATE avg_load_pct = VALUES(avg_load_pct),
-			max_load_pct = VALUES(max_load_pct), samples = VALUES(samples)`,
-	`INSERT INTO metrics_disk_hourly (device_id, path, hour, total_bytes, avg_used_bytes, max_use_pct, samples)
+			max_load_pct = VALUES(max_load_pct), samples = VALUES(samples)`},
+	{"metrics_disk", `INSERT INTO metrics_disk_hourly (device_id, path, hour, total_bytes, avg_used_bytes, max_use_pct, samples)
 		SELECT device_id, path, DATE_FORMAT(ts, '%Y-%m-%d %H:00:00') AS h,
 			MAX(total_bytes), AVG(used_bytes), MAX(use_pct), COUNT(*)
-		FROM metrics_disk WHERE ts >= ? AND ts < ? GROUP BY device_id, path, h
+		FROM metrics_disk{hint} WHERE device_id = ? AND ts >= ? AND ts < ? GROUP BY device_id, path, h
 		ON DUPLICATE KEY UPDATE total_bytes = VALUES(total_bytes),
 			avg_used_bytes = VALUES(avg_used_bytes), max_use_pct = VALUES(max_use_pct),
-			samples = VALUES(samples)`,
-	`INSERT INTO metrics_temp_hourly (device_id, sensor, hour, avg_temp_c, max_temp_c, samples)
+			samples = VALUES(samples)`},
+	{"metrics_temp", `INSERT INTO metrics_temp_hourly (device_id, sensor, hour, avg_temp_c, max_temp_c, samples)
 		SELECT device_id, sensor, DATE_FORMAT(ts, '%Y-%m-%d %H:00:00') AS h,
 			AVG(temp_c), MAX(temp_c), COUNT(*)
-		FROM metrics_temp WHERE ts >= ? AND ts < ? GROUP BY device_id, sensor, h
+		FROM metrics_temp{hint} WHERE device_id = ? AND ts >= ? AND ts < ? GROUP BY device_id, sensor, h
 		ON DUPLICATE KEY UPDATE avg_temp_c = VALUES(avg_temp_c),
-			max_temp_c = VALUES(max_temp_c), samples = VALUES(samples)`,
-	`INSERT INTO metrics_sensor_hourly (device_id, unit, sensor, hour, avg_value, min_value, max_value, samples)
+			max_temp_c = VALUES(max_temp_c), samples = VALUES(samples)`},
+	{"metrics_sensor", `INSERT INTO metrics_sensor_hourly (device_id, unit, sensor, hour, avg_value, min_value, max_value, samples)
 		SELECT device_id, unit, sensor, DATE_FORMAT(ts, '%Y-%m-%d %H:00:00') AS h,
 			AVG(value), MIN(value), MAX(value), COUNT(*)
-		FROM metrics_sensor WHERE ts >= ? AND ts < ? GROUP BY device_id, unit, sensor, h
+		FROM metrics_sensor{hint} WHERE device_id = ? AND ts >= ? AND ts < ? GROUP BY device_id, unit, sensor, h
 		ON DUPLICATE KEY UPDATE avg_value = VALUES(avg_value), min_value = VALUES(min_value),
-			max_value = VALUES(max_value), samples = VALUES(samples)`,
+			max_value = VALUES(max_value), samples = VALUES(samples)`},
 }
 
 // Rollup builds hourly rows for every completed hour since from.
+//
+// It runs one query per device, so each reads only that device's rows for the
+// hours asked for. (A plain "ts >= ? AND ts < ?" has no index to use and read
+// whole tables, millions of rows.) Each query runs at READ COMMITTED: it reads
+// a snapshot and takes no locks on the raw rows, so the poller's inserts never
+// wait behind a rollup. At the default REPEATABLE READ, INSERT ... SELECT
+// locks every row it reads, which made poll writes time out.
 func (s *Store) Rollup(from time.Time) error {
 	from = from.UTC().Truncate(time.Hour)
 	to := time.Now().UTC().Truncate(time.Hour)
-	for _, q := range rollupQueries {
-		if _, err := s.db.Exec(q, from, to); err != nil {
+	if !to.After(from) {
+		return nil
+	}
+	var ids []int64
+	rows, err := s.db.Query(`SELECT id FROM devices`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
 			return err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	for _, q := range rollupQueries {
+		query := strings.Replace(q.sql, "{hint}", s.deviceTSHint(q.table), 1)
+		start := time.Now()
+		for _, id := range ids {
+			if err := s.rollupDevice(query, id, from, to); err != nil {
+				return fmt.Errorf("%s rollup: %w", q.table, err)
+			}
+		}
+		if d := time.Since(start); d > 30*time.Second {
+			log.Printf("DB maintenance: %s rollup took %s", q.table, d.Round(time.Second))
 		}
 	}
 	return nil
+}
+
+// rollupDevice runs one rollup query for one device at READ COMMITTED.
+func (s *Store) rollupDevice(query string, id int64, from, to time.Time) error {
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(query, id, from, to); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // Prune deletes raw rows older than cutoff, a batch at a time so a large delete
