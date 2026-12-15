@@ -514,21 +514,8 @@ func (s *Store) Rollup(from time.Time) error {
 	if !to.After(from) {
 		return nil
 	}
-	var ids []int64
-	rows, err := s.db.Query(`SELECT id FROM devices`)
+	ids, err := s.deviceIDs()
 	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return err
-		}
-		ids = append(ids, id)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
 		return err
 	}
 
@@ -560,24 +547,70 @@ func (s *Store) rollupDevice(query string, id int64, from, to time.Time) error {
 	return tx.Commit()
 }
 
-// Prune deletes raw rows older than cutoff, a batch at a time so a large delete
-// doesn't hold locks against the poller.
+// Prune deletes raw rows older than cutoff without getting in the poller's way:
+//   - per device, so the (device_id, ts) index finds just the old rows
+//     instead of scanning the whole table ("ts < ?" alone has no index)
+//   - at READ COMMITTED, where a DELETE locks only the rows it deletes; at the
+//     default REPEATABLE READ it locks every row it scans, which blocked the
+//     poller's inserts until they timed out
+//   - a batch at a time, each in its own short transaction
 func (s *Store) Prune(cutoff time.Time) (int64, error) {
+	ids, err := s.deviceIDs()
+	if err != nil {
+		return 0, err
+	}
 	var total int64
 	for _, table := range []string{"metrics_cpu", "metrics_disk", "metrics_temp", "metrics_sensor", "poll_errors"} {
-		for {
-			res, err := s.db.Exec(`DELETE FROM `+table+` WHERE ts < ? LIMIT 10000`, cutoff.UTC())
-			if err != nil {
-				return total, fmt.Errorf("prune %s: %w", table, err)
+		start := time.Now()
+		for _, id := range ids {
+			for {
+				n, err := s.pruneBatch(table, id, cutoff.UTC())
+				if err != nil {
+					return total, fmt.Errorf("prune %s: %w", table, err)
+				}
+				total += n
+				if n < 10000 {
+					break
+				}
 			}
-			n, _ := res.RowsAffected()
-			total += n
-			if n < 10000 {
-				break
-			}
+		}
+		if d := time.Since(start); d > 30*time.Second {
+			log.Printf("DB maintenance: %s prune took %s", table, d.Round(time.Second))
 		}
 	}
 	return total, nil
+}
+
+func (s *Store) pruneBatch(table string, id int64, cutoff time.Time) (int64, error) {
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`DELETE FROM `+table+` WHERE device_id = ? AND ts < ? LIMIT 10000`, id, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, tx.Commit()
+}
+
+// deviceIDs lists every device id, for maintenance that works per device.
+func (s *Store) deviceIDs() ([]int64, error) {
+	rows, err := s.db.Query(`SELECT id FROM devices`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 // StartMaintenance rolls up and prunes now and then once an hour. Rollups look
