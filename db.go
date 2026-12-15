@@ -23,6 +23,9 @@ type Store struct {
 	// ip -> devices.id, so the poller doesn't look up the same IPs every minute
 	idMu    sync.Mutex
 	idsByIP map[string]int64
+
+	// raw metrics tables known to have idx_device_ts (table name -> true)
+	deviceTS sync.Map
 }
 
 // dbStore is nil when the database is disabled; the app then falls back to
@@ -184,8 +187,19 @@ func OpenStore(config *Config) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate sensor units: %w", err)
 	}
-	go addDeviceTimeIndexes(db)
-	return &Store{db: db, idsByIP: map[string]int64{}}, nil
+	s := &Store{db: db, idsByIP: map[string]int64{}}
+	go s.addDeviceTimeIndexes()
+	return s, nil
+}
+
+// deviceTSHint makes a raw history query use idx_device_ts once table has it.
+// MariaDB otherwise picks the primary key, whose order matches the ORDER BY,
+// and walks every row the device ever stored to skip the sort.
+func (s *Store) deviceTSHint(table string) string {
+	if _, ok := s.deviceTS.Load(table); ok {
+		return " FORCE INDEX (idx_device_ts)"
+	}
+	return ""
 }
 
 // deviceTimeIndexed lists the raw tables whose primary key puts sensor/path
@@ -197,7 +211,8 @@ var deviceTimeIndexed = []string{"metrics_sensor", "metrics_temp", "metrics_disk
 // the schema. It runs in the background with an online ALTER, so polling and
 // the web page keep working while a large table is indexed. It only does
 // work once.
-func addDeviceTimeIndexes(db *sql.DB) {
+func (s *Store) addDeviceTimeIndexes() {
+	db := s.db
 	for _, table := range deviceTimeIndexed {
 		var n int
 		err := db.QueryRow(`SELECT COUNT(*) FROM information_schema.STATISTICS
@@ -207,6 +222,7 @@ func addDeviceTimeIndexes(db *sql.DB) {
 			continue
 		}
 		if n > 0 {
+			s.deviceTS.Store(table, true)
 			continue
 		}
 		log.Printf("Adding (device_id, ts) index to %s; its history may stay slow until this finishes", table)
@@ -216,6 +232,7 @@ func addDeviceTimeIndexes(db *sql.DB) {
 			log.Printf("Adding index to %s failed: %v", table, err)
 			continue
 		}
+		s.deviceTS.Store(table, true)
 		log.Printf("Indexed %s in %s", table, time.Since(start).Round(time.Second))
 	}
 }
@@ -715,10 +732,10 @@ func (s *Store) History(ip string, since time.Time, hourly bool) (*History, erro
 		cpuQ = `SELECT ts, avg_load_pct, NULL FROM metrics_cpu
 			WHERE device_id = ? AND ts >= ? ORDER BY ts`
 		diskQ = `SELECT path, ts, 100 * used_bytes / NULLIF(total_bytes, 0), NULL, total_bytes
-			FROM metrics_disk WHERE device_id = ? AND ts >= ? ORDER BY path, ts`
-		tempQ = `SELECT sensor, ts, temp_c, NULL FROM metrics_temp
+			FROM metrics_disk` + s.deviceTSHint("metrics_disk") + ` WHERE device_id = ? AND ts >= ? ORDER BY path, ts`
+		tempQ = `SELECT sensor, ts, temp_c, NULL FROM metrics_temp` + s.deviceTSHint("metrics_temp") + `
 			WHERE device_id = ? AND ts >= ? ORDER BY sensor, ts`
-		sensorQ = `SELECT unit, sensor, ts, value, NULL, NULL FROM metrics_sensor
+		sensorQ = `SELECT unit, sensor, ts, value, NULL, NULL FROM metrics_sensor` + s.deviceTSHint("metrics_sensor") + `
 			WHERE device_id = ? AND ts >= ? ORDER BY unit, sensor, ts`
 	}
 
