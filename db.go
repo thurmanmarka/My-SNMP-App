@@ -70,6 +70,7 @@ var schema = []string{
 		use_pct     TINYINT UNSIGNED NOT NULL,
 		PRIMARY KEY (device_id, path, ts),
 		KEY idx_ts (ts),
+		KEY idx_device_ts (device_id, ts),
 		FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
 	) ENGINE=InnoDB`,
 	`CREATE TABLE IF NOT EXISTS metrics_temp (
@@ -79,6 +80,7 @@ var schema = []string{
 		temp_c    DECIMAL(6,2) NOT NULL,
 		PRIMARY KEY (device_id, sensor, ts),
 		KEY idx_ts (ts),
+		KEY idx_device_ts (device_id, ts),
 		FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
 	) ENGINE=InnoDB`,
 	// Other gauges (supply voltages, port currents), keyed by unit: "V", "A"
@@ -90,6 +92,7 @@ var schema = []string{
 		value     DECIMAL(14,4) NOT NULL,
 		PRIMARY KEY (device_id, unit, sensor, ts),
 		KEY idx_ts (ts),
+		KEY idx_device_ts (device_id, ts),
 		FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
 	) ENGINE=InnoDB`,
 	`CREATE TABLE IF NOT EXISTS poll_errors (
@@ -181,7 +184,40 @@ func OpenStore(config *Config) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate sensor units: %w", err)
 	}
+	go addDeviceTimeIndexes(db)
 	return &Store{db: db, idsByIP: map[string]int64{}}, nil
+}
+
+// deviceTimeIndexed lists the raw tables whose primary key puts sensor/path
+// between device_id and ts. Without a (device_id, ts) index, a history query
+// for "this device, last 24h" reads every row the device ever stored.
+var deviceTimeIndexed = []string{"metrics_sensor", "metrics_temp", "metrics_disk"}
+
+// addDeviceTimeIndexes adds idx_device_ts to tables created before it was in
+// the schema. It runs in the background with an online ALTER, so polling and
+// the web page keep working while a large table is indexed. It only does
+// work once.
+func addDeviceTimeIndexes(db *sql.DB) {
+	for _, table := range deviceTimeIndexed {
+		var n int
+		err := db.QueryRow(`SELECT COUNT(*) FROM information_schema.STATISTICS
+			WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND INDEX_NAME = 'idx_device_ts'`, table).Scan(&n)
+		if err != nil {
+			log.Printf("Index check on %s failed: %v", table, err)
+			continue
+		}
+		if n > 0 {
+			continue
+		}
+		log.Printf("Adding (device_id, ts) index to %s; its history may stay slow until this finishes", table)
+		start := time.Now()
+		if _, err := db.Exec(`ALTER TABLE ` + table +
+			` ADD INDEX idx_device_ts (device_id, ts), ALGORITHM=INPLACE, LOCK=NONE`); err != nil {
+			log.Printf("Adding index to %s failed: %v", table, err)
+			continue
+		}
+		log.Printf("Indexed %s in %s", table, time.Since(start).Round(time.Second))
+	}
 }
 
 // widenSensorUnits fixes tables created when the unit column was VARCHAR(8),
